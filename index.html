@@ -92,13 +92,14 @@ footer a{color:inherit}
   <button class="go" type="submit" id="go">Beste Verbindung suchen</button>
 </form>
 <div id="status"></div>
-<div id="list"><div class="empty">Tippe auf „Beste Verbindung suchen“.<br>Geprüft wird direkt und über jeden Umsteigeort.</div></div>
+<div id="list"><div class="empty">Tippe auf „Beste Verbindung suchen“.<br>Umsteigeorte werden automatisch erkannt.</div></div>
 <footer>Daten: <a href="https://transitous.org/sources/">Transitous &amp; Quellen</a> · © OpenStreetMap</footer>
 <div id="set" role="dialog" aria-modal="true" aria-labelledby="sh">
   <div class="sheet">
     <h2 id="sh">Einstellungen</h2>
-    <label>Umsteigeorte zum Ausprobieren (mit ; trennen)<input id="vias" autocomplete="off"></label>
-    <p>Die App sucht einmal normal und zusätzlich mit erzwungenem Umstieg in jedem dieser Orte. Danach sortiert sie alles nach Ankunftszeit. Umstiege unter 4 Minuten sind rot markiert.</p>
+    <p>Umsteigeorte findet die App selbst: Sie schaut, an welchen Bahnhöfen dein Bus an einer Zugstrecke vorbeifährt, prüft jeden davon als Umstieg und merkt sich die Treffer für diese Strecke. Danach wird alles nach Ankunftszeit sortiert. Umstiege unter 4 Minuten sind rot markiert.</p>
+    <label>Zusätzliche Umsteigeorte (optional, mit ; trennen)<input id="vias" autocomplete="off" placeholder="z. B. Sonthofen"></label>
+    <button class="sec" type="button" id="forget">Gelernte Umsteigeorte vergessen</button>
     <p>Freier Fahrplandienst Transitous – bitte nur für eigene Suchen nutzen.</p>
     <button class="go" type="button" id="close">Fertig</button>
   </div>
@@ -108,10 +109,11 @@ footer a{color:inherit}
 const API='https://api.transitous.org/api';
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const DEF={from:'Knechtenhofen, Oberstaufen',to:'Kempten (Allgäu) Hbf',vias:'Oberstaufen Bahnhof; Immenstadt'};
+const DEF={from:'Knechtenhofen, Oberstaufen',to:'Kempten (Allgäu) Hbf',vias:''};
 let store={};try{store=JSON.parse(localStorage.getItem('vf')||'{}')}catch(e){}
+let learned={};try{learned=JSON.parse(localStorage.getItem('vf-hubs')||'{}')}catch(e){}
 let geoCache={};try{geoCache=JSON.parse(localStorage.getItem('vf-geo')||'{}')}catch(e){}
-const save=()=>{try{localStorage.setItem('vf',JSON.stringify({from:$('from').value,to:$('to').value,vias:$('vias').value}));localStorage.setItem('vf-geo',JSON.stringify(geoCache))}catch(e){}};
+const save=()=>{try{localStorage.setItem('vf',JSON.stringify({from:$('from').value,to:$('to').value,vias:$('vias').value}));localStorage.setItem('vf-geo',JSON.stringify(geoCache));localStorage.setItem('vf-hubs',JSON.stringify(learned))}catch(e){}};
 for(const k of ['from','to','vias'])$(k).value=store[k]??DEF[k];
 const pad=n=>String(n).padStart(2,'0');
 const setForm=d=>{$('date').value=`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;$('time').value=`${pad(d.getHours())}:${pad(d.getMinutes())}`};
@@ -123,13 +125,13 @@ const status=(t,err)=>{$('status').textContent=t;$('status').className=err?'err'
 
 async function stop(name){
   const key=name.trim().toLowerCase();
-  if(geoCache[key])return geoCache[key];
+  if(geoCache[key]&&geoCache[key].lat!=null)return geoCache[key];
   const r=await fetch(`${API}/v1/geocode?text=${encodeURIComponent(name)}&type=STOP&language=de`);
   if(!r.ok)throw new Error(`Haltestellensuche „${name}“: HTTP ${r.status}`);
   const stops=(await r.json()).filter(m=>m.type==='STOP');
   const m=stops.find(m=>m.lat>47.2&&m.lat<48.2&&m.lon>9.6&&m.lon<10.9)||stops[0];
   if(!m)throw new Error(`Keine Haltestelle für „${name}“ gefunden`);
-  return geoCache[key]={id:m.id,name:m.name};
+  return geoCache[key]={id:m.id,name:m.name,lat:m.lat,lon:m.lon};
 }
 
 async function plan(from,to,via,when){
@@ -153,6 +155,28 @@ const icon=mode=>mode==='WALK'
  :'<svg viewBox="0 0 24 24" fill="#e8590c" aria-label="Bus"><path d="M4 16c0 .9.4 1.7 1 2.2V20a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-1h8v1a1 1 0 0 0 1 1h1a1 1 0 0 0 1-1v-1.8c.6-.5 1-1.3 1-2.2V6c0-3.5-3.6-4-8-4S4 2.5 4 6zm3.5 1a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm9 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zM18 11H6V6h12z"/></svg>';
 const delay=(real,sched)=>{if(!real||!sched)return '';const d=mins(sched,real);return d>0?`<span class="del">+${d}</span>`:''};
 const line=l=>esc(l.displayName||l.routeShortName||l.tripShortName||'');
+
+// --- Automatische Umsteige-Erkennung ---
+// Idee: Ein Bus (Zubringer) fährt oft an mehreren Bahnhöfen vorbei. Überall dort, wo eine
+// Bushaltestelle des Zubringers nahe an einem Halt einer Zugfahrt liegt (< 500 m), kann man
+// umsteigen. Diese Orte werden anschließend einzeln als erzwungener Umstieg geprüft.
+const dist=(a,b)=>{if(a?.lat==null||b?.lat==null)return 1e9;const R=6371e3,r=Math.PI/180,dl=(b.lat-a.lat)*r,dn=(b.lon-a.lon)*r,x=Math.sin(dl/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(x))};
+const stopsOf=l=>[l.from,...(l.intermediateStops||[]),l.to].filter(Boolean);
+const short=n=>String(n||'').replace(/\s*\(.*?\)/g,'').replace(/,?\s*(Bahnhof|Bf\.?|Hbf)\b/gi,'').trim()||n;
+function discover(its,from,to){
+  const transit=its.flatMap(it=>it.legs.filter(l=>l.mode!=='WALK'));
+  const rail=transit.filter(l=>RAIL.test(l.mode)),feed=transit.filter(l=>!RAIL.test(l.mode));
+  const railStops=rail.flatMap(stopsOf).filter(s=>s.stopId);
+  const found=new Map();
+  const add=(s,w)=>{if(!s?.stopId||dist(s,from)<500||dist(s,to)<500)return;const k=short(s.name).toLowerCase();const o=found.get(k)||{id:s.stopId,name:short(s.name),lat:s.lat,lon:s.lon,score:0};o.score+=w;found.set(k,o)};
+  for(const f of feed)for(const fs of stopsOf(f)){
+    const r=railStops.find(rs=>dist(fs,rs)<500);
+    if(r)add(r,1);else if(/bahnhof|\bbf\b|hbf/i.test(fs.name||''))add(fs,.5);
+  }
+  // Umstiegspunkte der gefundenen Verbindungen selbst
+  for(const it of its){const t=it.legs.filter(l=>l.mode!=='WALK');for(let i=0;i<t.length-1;i++)add(t[i].to,2)}
+  return [...found.values()].sort((a,b)=>b.score-a.score);
+}
 
 function render(list){
   if(!list.length){$('list').innerHTML='<div class="empty">Keine Verbindung im Suchzeitraum gefunden.</div>';return}
@@ -181,10 +205,26 @@ async function search(when){
   try{
     status('Suche Haltestellen …');
     const from=await stop($('from').value),to=await stop($('to').value);
-    const viaStops=[];for(const v of $('vias').value.split(';').map(s=>s.trim()).filter(Boolean))viaStops.push(await stop(v));
+    const manual=[];for(const v of $('vias').value.split(';').map(s=>s.trim()).filter(Boolean))manual.push(await stop(v));
+    const rk=`${from.id}|${to.id}`,known=[...(learned[rk]||[]),...manual];
     save();
-    status(`Prüfe ${viaStops.length+1} Varianten …`);
-    const results=await Promise.allSettled([plan(from,to,null,when),...viaStops.map(v=>plan(from,to,v,when))]);
+    // Stufe 1: normale Suche + bereits bekannte Umsteigeorte
+    status(`Suche Verbindungen${known.length?` + ${known.length} bekannte Umstiege`:''} …`);
+    const res1=await Promise.allSettled([plan(from,to,null,when),...known.map(v=>plan(from,to,v,when))]);
+    let results=[...res1];
+    const its1=res1.flatMap(r=>r.status==='fulfilled'?r.value:[]);
+    // Stufe 2: neue Umsteigeorte automatisch erkennen und prüfen
+    const hubs=discover(its1,from,to);
+    const fresh=hubs.filter(h=>!known.some(k=>k.id===h.id||short(k.name).toLowerCase()===h.name.toLowerCase())).slice(0,Math.max(0,5-known.length));
+    if(fresh.length){
+      status(`Prüfe Umstieg in ${fresh.map(h=>h.name).join(', ')} …`);
+      results=results.concat(await Promise.allSettled(fresh.map(v=>plan(from,to,v,when))));
+    }
+    // Merken: alle Umsteigeorte, die echte Verbindungen geliefert haben
+    const good=[...(learned[rk]||[])];
+    for(const v of [...known,...fresh])if(!good.some(g=>g.id===v.id)&&!manual.includes(v))good.push({id:v.id,name:short(v.name)});
+    learned[rk]=good.slice(-6);save();
+    const checked=[...new Set([...known,...fresh].map(h=>short(h.name)))];
     const failed=results.filter(r=>r.status==='rejected');
     if(failed.length===results.length)throw failed[0].reason;
     const seen=new Map();
@@ -195,7 +235,7 @@ async function search(when){
     const all=[...seen.values()].filter(it=>new Date(it.startTime)>=new Date(when.getTime()-60000))
       .sort((a,b)=>new Date(a.endTime)-new Date(b.endTime)||new Date(b.startTime)-new Date(a.startTime)||a.transfers-b.transfers).slice(0,8);
     render(all);
-    status(`${from.name} → ${to.name}${failed.length?` · ${failed.length} Variante(n) fehlgeschlagen`:''}`);
+    status(`${checked.length?`Geprüft: direkt, ${checked.join(', ')}`:'Keine Umsteigeorte gefunden – nur direkt geprüft'}${failed.length?` · ${failed.length} fehlgeschlagen`:''}`);
   }catch(e){
     status(`Fehler: ${e.message}. Internetverbindung prüfen.`,true);
   }finally{busy=false;$('go').disabled=false;$('go').textContent='Beste Verbindung suchen'}
@@ -209,6 +249,7 @@ $('list').addEventListener('click',e=>{
   const b=e.target.closest('.sum');if(!b)return;
   const c=b.parentElement;c.classList.toggle('open');b.setAttribute('aria-expanded',c.classList.contains('open'));
 });
+$('forget').addEventListener('click',()=>{learned={};save();$('forget').textContent='Vergessen ✓'});
 $('opts').addEventListener('click',()=>$('set').classList.add('on'));
 $('close').addEventListener('click',()=>{$('set').classList.remove('on');save()});
 $('set').addEventListener('click',e=>{if(e.target.id==='set'){$('set').classList.remove('on');save()}});
